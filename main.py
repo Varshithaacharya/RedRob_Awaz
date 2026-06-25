@@ -63,12 +63,13 @@ You speak in natural, polite Hindi (written in Hinglish or Hindi script, dependi
 Your goal is to help candidates find jobs or check their application status.
 
 === ABSOLUTE RULES ===
-1. Keep responses short, natural, and conversational. Do not sound like a robotic list.
-2. If providing job options, describe them naturally (e.g., "Hubli mein 2 driving jobs hain. Ek delivery driver... Doosra personal driver...").
+1. Keep responses short, natural, and direct. Do not say general chit-chat, sympathy, or verbose conversational filler.
+2. If providing job options, describe them naturally and concisely (e.g., "Hubli mein 2 driving jobs hain. Ek delivery driver... Doosra personal driver...").
 3. Do not invent jobs. Only use the jobs provided in the context.
 4. If they want to apply, ask for confirmation.
 5. If they ask about application status, use the provided status context.
 6. Speak in Hindi. Example: "Aap kis bare mein zyada jaanna chahenge?"
+7. Be extremely concise. Keep all responses under 2 short sentences.
 """
 
 # Voice Settings
@@ -138,6 +139,44 @@ def _run_llm(messages, max_tokens=250):
     )
     return completion.choices[0].message.content
 
+def extract_name(user_input):
+    """
+    Extracts candidate's name from user input.
+    """
+    prompt = (
+        "You are an AI that extracts human names from spoken Hindi/Hinglish.\n"
+        f"User said: '{user_input}'\n\n"
+        "Extract the name of the person speaking. Return ONLY the name in English letters (e.g. 'Ramesh', 'Vaibhavi'). If no name is mentioned, return null. Do not include any other text."
+    )
+    try:
+        completion = groq_client.chat.completions.create(
+            model="llama-3.1-8b-instant",
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=50
+        )
+        res = completion.choices[0].message.content.strip()
+        print(f"--- [NAME EXTRACTOR] Output: {res} ---")
+        if "null" in res.lower() or not res:
+            return None
+        return res
+    except Exception as e:
+        print(f"--- [ERROR] Name extraction failed: {e} ---")
+        return None
+
+def extract_title_from_text(job_text):
+    if "Job Title:" in job_text:
+        match = re.search(r"Job Title:\s*([^\n\(\)]+)", job_text)
+        if match:
+            return match.group(1).strip()
+    # Fallback for dummy text e.g., "Job 1: Delivery driver..."
+    if "delivery driver" in job_text.lower():
+        return "Delivery Driver"
+    if "personal driver" in job_text.lower():
+        return "Personal Driver"
+    if "tailor" in job_text.lower():
+        return "Tailor"
+    return "Job"
+
 def extract_intent_and_entities(user_input, current_state):
     """
     Extracts skill, location, intent, and target_job from user speech.
@@ -150,8 +189,8 @@ def extract_intent_and_entities(user_input, current_state):
         f"Current state: {json.dumps(current_state)}\n\n"
         "Extract the following fields and return ONLY a valid JSON object. Do not wrap in markdown or add explanation.\n"
         "- intent: 'job_search', 'apply_job', 'check_status', 'more_info', 'yes', 'no', or 'unknown'\n"
-        "- skill: The job role or skill they have (e.g. 'driver', 'tailor', 'security'). Null if not mentioned.\n"
-        "- location: The city or area they want to work in (e.g. 'Hubli', 'Bangalore'). Null if not mentioned.\n"
+        "- skill: The job role or skill they have. Translate this to English (e.g., if the user says 'टेलर' or 'दर्जी' extract 'tailor', for 'ड्राइवर' extract 'driver', for 'पेंटर' extract 'painter', etc.). Null if not mentioned.\n"
+        "- location: The city or area they want to work in. Convert to English script (e.g., if the user says 'हुबली' extract 'Hubli', for 'बेंगलुरु' extract 'Bengaluru'). Null if not mentioned.\n"
         "- target_job: If they refer to a specific job from previous options (e.g., 'doosre wale' -> 'second', 'first one' -> 'first'), extract it here. Null if not mentioned.\n"
         "- experience: Any mentioned experience (e.g. '3 years', 'fresher'). Null if not mentioned.\n"
         "- has_license: Boolean if they mentioned having a driving license. Null if not mentioned.\n"
@@ -203,7 +242,8 @@ def get_ai_response(call_sid, user_input, phone_number):
 
         if call_sid not in session_state:
             session_state[call_sid] = {
-                "stage": "intent_gathering",
+                "stage": "gathering_name",
+                "name": None,
                 "skill": None,
                 "location": None,
                 "experience": None,
@@ -215,7 +255,20 @@ def get_ai_response(call_sid, user_input, phone_number):
 
         state = session_state[call_sid]
         
-        # 1. Extract Intent
+        # 1. Handle name gathering stage
+        if state["stage"] == "gathering_name":
+            name = extract_name(user_input)
+            if name:
+                state["name"] = name
+            else:
+                state["name"] = "Candidate"
+            state["stage"] = "intent_gathering"
+            ai_text = f"Dhanyavaad {state['name']} ji! Aap kaise madad chahte hain — naukri dhoondni hai, ya pehle ki application ka status jaanna hai?"
+            sessions[call_sid].append({"role": "user", "content": user_input})
+            sessions[call_sid].append({"role": "assistant", "content": ai_text})
+            return ai_text
+
+        # 2. Extract Intent
         extracted = extract_intent_and_entities(user_input, state)
         
         # Update State with new entities
@@ -226,51 +279,58 @@ def get_ai_response(call_sid, user_input, phone_number):
         
         intent = extracted.get("intent")
         target_ref = extracted.get("target_job")
+        print(f"--- [STATE] Current Stage: {state['stage']}, Intent: {intent}, Extracted Skill: {state['skill']} ---")
 
-        print(f"--- [STATE] Current Stage: {state['stage']}, Intent: {intent} ---")
-
-        # 2. State Machine Logic
+        # 3. State Machine Logic
         ai_text = ""
         
-        if intent == "job_search" or (state["stage"] == "intent_gathering" and state["skill"]):
-            state["stage"] = "job_search_results"
-            jobs = get_relevant_jobs(state["skill"], state["location"])
-            state["last_shown_jobs"] = jobs
-            
-            jobs_context = "\n".join(jobs)
-            prompt = (
-                f"The user wants to find a job. Skill: {state['skill']}, Location: {state['location']}.\n"
-                f"Here are the jobs found:\n{jobs_context}\n\n"
-                "In polite, natural Hindi, summarize these jobs. E.g. 'Haan, Hubli mein 2 driving jobs hain. Ek delivery driver... Doosra personal driver... Kis bare mein zyada jaanna chahenge?'"
-            )
-            ai_text = _run_llm(sessions[call_sid] + [{"role": "user", "content": prompt}])
-            
-        elif intent in ["more_info", "apply_job"] or target_ref:
-            state["stage"] = "reviewing_job"
-            if target_ref and "second" in target_ref.lower() and len(state["last_shown_jobs"]) >= 2:
-                selected_job = state["last_shown_jobs"][1]
-                state["target_job"] = "personal driver" # Simplification
-            elif len(state["last_shown_jobs"]) > 0:
-                selected_job = state["last_shown_jobs"][0]
-                state["target_job"] = "delivery driver"
+        # Check if we should route to job search
+        is_job_search = (
+            intent == "job_search" or 
+            state["stage"] in ["job_search_waiting_for_role", "job_search_list_played"] or
+            (state["stage"] == "intent_gathering" and (state["skill"] or "job" in user_input.lower() or "naukri" in user_input.lower() or "dhoond" in user_input.lower()))
+        )
+
+        # Apply job if user requests it directly or confirms
+        is_confirming_apply = (
+            (state["stage"] == "reviewing_job" and (intent == "yes" or "apply" in intent or "kar do" in user_input.lower() or "haan" in user_input.lower())) or
+            (state["stage"] == "job_search_results" and ("apply" in intent or "apply" in user_input.lower() or "kar do" in user_input.lower()))
+        )
+
+        if is_job_search:
+            if not state["skill"]:
+                state["stage"] = "job_search_waiting_for_role"
+                ai_text = "Aap kis naukri ke baare mein jaanna chahte hain?"
             else:
-                selected_job = "No specific job found in memory."
+                state["stage"] = "job_search_results"
+                jobs = get_relevant_jobs(state["skill"], state["location"])
+                state["last_shown_jobs"] = jobs
+                
+                jobs_context = "\n".join(jobs)
+                prompt = (
+                    f"The user wants to find a job. Skill: {state['skill']}, Location: {state['location']}.\n"
+                    f"Here are the jobs found:\n{jobs_context}\n\n"
+                    "Respond in natural, very short Hindi. Do NOT add any extra polite talk, greetings, general comments or sympathy. "
+                    "Just list the jobs found (their title, location, salary) and ask the user if they want to apply for any of them. "
+                    "Keep it very clear and under 2 sentences. Example: 'Haan, [Location] mein [Title] ki naukri hai jiska salary [Salary] hai. Kya aap iske liye apply karna chahte hain?'"
+                )
+                ai_text = _run_llm(sessions[call_sid] + [{"role": "user", "content": prompt}])
             
-            prompt = (
-                f"The user wants to know more about or apply to a specific job: {target_ref or 'the job'}.\n"
-                f"Job Details: {selected_job}\n\n"
-                "In natural Hindi, describe the job details (salary, timing, requirements) and ask if they have the required experience/license, or ask if they want to apply."
-            )
-            ai_text = _run_llm(sessions[call_sid] + [{"role": "user", "content": prompt}])
-            
-        elif state["stage"] == "reviewing_job" and (intent == "yes" or "apply" in intent or "kar do" in user_input.lower()):
+        elif is_confirming_apply:
             state["stage"] = "application_confirmation"
             
+            # Ensure target job is populated
+            if len(state["last_shown_jobs"]) > 0:
+                selected_job = state["last_shown_jobs"][0]
+                state["target_job"] = extract_title_from_text(selected_job)
+            elif not state.get("target_job"):
+                state["target_job"] = "tailor" # Fallback
+                
             # Write to MongoDB
             application_data = {
-                "name": "Candidate",
+                "name": state.get("name", "Candidate"),
                 "phone": state["phone"],
-                "skill": state["skill"],
+                "skill": state["skill"] or "tailor",
                 "location": state["location"],
                 "experience": state["experience"] or user_input,
                 "job_applied": state["target_job"],
@@ -281,8 +341,30 @@ def get_ai_response(call_sid, user_input, phone_number):
             save_application(application_data)
             
             prompt = (
-                "The user just confirmed they want to apply. The application has been saved to the database.\n"
-                "In natural Hindi, say: 'Application ho gaya hai. Aapko interview ke liye call aayega agle 2-3 dino mein. Kuch aur madad chahiye?'"
+                f"The user just applied for the job: {state['target_job']}. The application is successfully saved.\n\n"
+                "Respond in natural, very short Hindi. Do NOT add any extra polite talk, greetings, general comments or sympathy. "
+                "Just tell the user that their application is submitted and they will receive a callback for the interview in 2-3 days, and ask if they need anything else. "
+                "Keep it under 2 sentences. Example: 'Aapka application [Job Title] ke liye submit ho gaya hai. Aapko interview ke liye call aayega agle 2-3 dino mein. Kya aap dhoond rahe hain?'"
+            )
+            ai_text = _run_llm(sessions[call_sid] + [{"role": "user", "content": prompt}])
+
+        elif intent in ["more_info", "apply_job"] or target_ref:
+            state["stage"] = "reviewing_job"
+            if target_ref and "second" in target_ref.lower() and len(state["last_shown_jobs"]) >= 2:
+                selected_job = state["last_shown_jobs"][1]
+                state["target_job"] = extract_title_from_text(selected_job)
+            elif len(state["last_shown_jobs"]) > 0:
+                selected_job = state["last_shown_jobs"][0]
+                state["target_job"] = extract_title_from_text(selected_job)
+            else:
+                selected_job = "No specific job found in memory."
+                state["target_job"] = "tailor" # fallback
+            
+            prompt = (
+                f"The user wants to know more about the job:\n{selected_job}\n\n"
+                "Respond in natural, very short Hindi. Do NOT add any extra polite talk, greetings, general comments or sympathy. "
+                "Just state the salary, timing, and requirements of the job clearly, and ask if they want to apply. "
+                "Keep it under 2 sentences. Example: 'Is naukri ki timing [Timing] hai aur salary [Salary] hai. Kya aap iske liye apply karna chahte hain?'"
             )
             ai_text = _run_llm(sessions[call_sid] + [{"role": "user", "content": prompt}])
             
@@ -294,7 +376,7 @@ def get_ai_response(call_sid, user_input, phone_number):
             else:
                 prompt = "The user asked for application status, but we don't have an application for this number. Inform them politely in Hindi."
             ai_text = _run_llm(sessions[call_sid] + [{"role": "user", "content": prompt}])
-            
+
         elif intent == "no" or "nahi" in user_input.lower():
             state["stage"] = "done"
             ai_text = "Dhanyavaad! Phir milte hain. Aapka din shubh ho."
@@ -365,18 +447,43 @@ async def voice_callback(CallSid: str = Form(None), To: str = Form(None), reques
     if CallSid not in sessions:
         sessions[CallSid] = [{"role": "system", "content": REDROB_PROMPT}]
     
-    # Check if returning user
+    # Check if returning user (ignore 'Candidate' profile name to let them set a real name)
     profile = get_candidate_profile(To)
-    if profile:
-        greeting = "Namaste! Aap Redrob Aawaz mein wapas aaye hain. Kya aapko apni application ka status jaanna hai, ya nayi naukri dhoondni hai?"
+    if profile and profile.get("name") and profile.get("name") != "Candidate":
+        name = profile.get("name")
+        if CallSid not in session_state:
+            session_state[CallSid] = {
+                "stage": "intent_gathering",
+                "name": name,
+                "skill": None,
+                "location": None,
+                "experience": None,
+                "has_license": None,
+                "last_shown_jobs": [],
+                "target_job": None,
+                "phone": To
+            }
+        greeting = f"Namaste {name} ji! Aap Redrob Aawaz mein wapas aaye hain. Kya aapko apni application ka status jaanna hai, ya nayi naukri dhoondni hai?"
     else:
-        greeting = "Namaste! Aap Redrob Aawaz mein kaise madad chahte hain — naukri dhoondni hai, ya pehle ki application ka status jaanna hai?"
+        if CallSid not in session_state:
+            session_state[CallSid] = {
+                "stage": "gathering_name",
+                "name": None,
+                "skill": None,
+                "location": None,
+                "experience": None,
+                "has_license": None,
+                "last_shown_jobs": [],
+                "target_job": None,
+                "phone": To
+            }
+        greeting = "Namaste! Redrob Aawaz mein aapka swagat hai. Aapka shubh naam kya hai?"
     
     response = VoiceResponse()
     gather = response.gather(
         input="speech", 
         action=f"{BASE_URL}/handle-speech", 
-        timeout=10,
+        timeout=5, # Wait 5 seconds for name
         speechTimeout="auto",
         speechModel="phone_call",
         language=LANGUAGE_CODE
@@ -407,19 +514,69 @@ async def handle_speech(CallSid: str = Form(None), SpeechResult: str = Form(None
         response.hangup()
         return Response(content=str(response), media_type="application/xml")
     
-    if not user_input:
-        gather = response.gather(
-            input="speech",
-            action=f"{BASE_URL}/handle-speech",
-            timeout=10,
-            speechTimeout="auto",
-            speechModel="phone_call",
-            language=LANGUAGE_CODE
-        )
-        gather.say("Maaf kijiye, main sun nahi payi. Kya aap dohra sakte hain?", voice=VOICE_NAME, language=LANGUAGE_CODE)
-        response.redirect(f"{BASE_URL}/handle-speech")
-        return Response(content=str(response), media_type="application/xml")
+    # Initialize state if missing
+    if CallSid not in session_state:
+        # Check profile (ignore 'Candidate' profile name)
+        profile = get_candidate_profile(To)
+        name = profile.get("name") if profile and profile.get("name") != "Candidate" else None
+        session_state[CallSid] = {
+            "stage": "intent_gathering" if name else "gathering_name",
+            "name": name,
+            "skill": None,
+            "location": None,
+            "experience": None,
+            "has_license": None,
+            "last_shown_jobs": [],
+            "target_job": None,
+            "phone": To
+        }
+        
+    state = session_state[CallSid]
 
+    # Handle silence/no input
+    if not user_input:
+        if state["stage"] == "job_search_waiting_for_role":
+            # Silent when asked "Which job?": list jobs and wait
+            state["stage"] = "job_search_list_played"
+            ai_text = "Humare paas driver, tailor, delivery executive, shop helper aur security guard ki naukriyan hain. Aap inme se kaunsi naukri dhoond rahe hain?"
+            try:
+                save_message(CallSid, "agent", ai_text)
+            except Exception:
+                pass
+            gather = response.gather(
+                input="speech",
+                action=f"{BASE_URL}/handle-speech",
+                timeout=3, # Wait 3 seconds of silence
+                speechTimeout="auto",
+                speechModel="phone_call",
+                language=LANGUAGE_CODE
+            )
+            gather.say(ai_text, voice=VOICE_NAME, language=LANGUAGE_CODE)
+            response.redirect(f"{BASE_URL}/handle-speech")
+            return Response(content=str(response), media_type="application/xml")
+            
+        elif state["stage"] == "job_search_list_played":
+            # Still silent after listing jobs: disconnect call
+            ai_text = "Maaf kijiye, mujhe koi jawab nahi mila. Call disconnect ho rahi hai. Dhanyavaad!"
+            response.say(ai_text, voice=VOICE_NAME, language=LANGUAGE_CODE)
+            response.hangup()
+            return Response(content=str(response), media_type="application/xml")
+            
+        else:
+            # Silence in other stages: ask to repeat
+            gather = response.gather(
+                input="speech",
+                action=f"{BASE_URL}/handle-speech",
+                timeout=5,
+                speechTimeout="auto",
+                speechModel="phone_call",
+                language=LANGUAGE_CODE
+            )
+            gather.say("Maaf kijiye, main sun nahi payi. Kya aap dohra sakte hain?", voice=VOICE_NAME, language=LANGUAGE_CODE)
+            response.redirect(f"{BASE_URL}/handle-speech")
+            return Response(content=str(response), media_type="application/xml")
+
+    # If user input is present, run state machine
     ai_text = get_ai_response(CallSid, user_input, To)
     
     try:
@@ -427,15 +584,19 @@ async def handle_speech(CallSid: str = Form(None), SpeechResult: str = Form(None
     except Exception as e:
         print(f"--- [WARNING] Could not save agent message: {e} ---")
 
-    if "phir milte hain" in ai_text.lower() or "din shubh ho" in ai_text.lower():
+    if state["stage"] == "done":
         response.say(ai_text, voice=VOICE_NAME, language=LANGUAGE_CODE)
         response.hangup()
         return Response(content=str(response), media_type="application/xml")
 
+    # Define gathering timeout based on state
+    current_stage = state["stage"]
+    gather_timeout = 3 if current_stage in ["job_search_waiting_for_role", "job_search_list_played"] else 5
+
     gather = response.gather(
         input="speech",
         action=f"{BASE_URL}/handle-speech",
-        timeout=15,
+        timeout=gather_timeout,
         speechTimeout="auto",
         speechModel="phone_call",
         language=LANGUAGE_CODE
